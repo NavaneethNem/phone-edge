@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "phone-edge.hub",
+  "name": "Phone Hub",
+  "version": "0.1.0",
+  "author": "Phone Edge",
+  "description": "Phone Edge input sharing and KDE Connect controls",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Phone Hub",
+    "description": "Choose a phone position and control sharing",
+    "category": "Connectivity",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

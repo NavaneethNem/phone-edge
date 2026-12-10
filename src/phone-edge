@@ -1,0 +1,277 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: Apache-2.0
+"""Configure and control a per-user Phone Edge installation."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+import dbus
+
+from phone_edge_config import (
+    CONFIG_DIR, DESKTOP, LAYOUT, PHONE, PORT, RUNTIME_DIR, SETTINGS, UNIT,
+    bluetooth_address, current_side, layout_text, load, write_private,
+)
+
+KDE = "org.kde.kdeconnect"
+KDE_DEVICE = KDE + ".device"
+PLUGINS = {"notifications": "kdeconnect_notifications", "clipboard": "kdeconnect_clipboard"}
+UNIT_STATES = {
+    "active": "connected", "reloading": "connected", "activating": "waiting",
+    "deactivating": "waiting", "inactive": "off", "failed": "off",
+}
+ERRORS = (OSError, ValueError, subprocess.SubprocessError, dbus.DBusException)
+
+
+def run(*command, timeout=5):
+    return subprocess.run(command, check=True, capture_output=True, text=True, timeout=timeout).stdout.strip()
+
+
+def paired_devices():
+    bus = dbus.SystemBus()
+    objects = bus.get_object("org.bluez", "/").GetManagedObjects(
+        dbus_interface="org.freedesktop.DBus.ObjectManager", timeout=4
+    )
+    adapters = {
+        path: str(props["org.bluez.Adapter1"]["Address"])
+        for path, props in objects.items() if "org.bluez.Adapter1" in props
+    }
+    for props in objects.values():
+        device = props.get("org.bluez.Device1", {})
+        if device.get("Paired") and device.get("Bonded", True):
+            adapter = adapters.get(device.get("Adapter"))
+            if adapter:
+                yield str(device["Address"]), adapter, str(device.get("Alias", "Bluetooth device"))
+
+
+def create_certificate(path, name):
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with TemporaryDirectory(dir=path.parent) as temp_dir:
+        key = Path(temp_dir) / "key.pem"
+        cert = Path(temp_dir) / "cert.pem"
+        run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-days", "3650", "-subj", f"/CN={name}",
+            "-keyout", str(key), "-out", str(cert), timeout=15)
+        write_private(path, cert.read_text() + key.read_text())
+
+
+def certificate_hash(path):
+    cert = subprocess.check_output(["openssl", "x509", "-in", str(path), "-outform", "DER"], timeout=5)
+    return hashlib.sha256(cert).hexdigest()
+
+
+def deskflow_settings(port):
+    certificate = json.dumps(str(CONFIG_DIR / "tls/server.pem"), ensure_ascii=False)
+    external_layout = json.dumps(str(LAYOUT), ensure_ascii=False)
+    return (
+        f"[core]\ncomputerName={DESKTOP}\ncoreMode=2\ninterface=127.0.0.1\nport={port}\n"
+        f"\n[log]\nlevel=Info\n\n[security]\ncertificate={certificate}\n"
+        "tlsEnabled=true\ncheckPeerFingerprints=true\n"
+        f"\n[server]\nenableClipboard=false\nexternalConfig=true\nexternalConfigFile={external_layout}\n"
+        f"\n[computer_{DESKTOP}]\nname={DESKTOP}\n\n[computer_{PHONE}]\nname={PHONE}\n"
+    )
+
+
+def setup(args):
+    if unit_state() not in ("off", "unavailable"):
+        raise ValueError("Stop sharing before changing the paired phone or server settings.")
+    phone = bluetooth_address(args.phone)
+    adapter = bluetooth_address(args.adapter) if args.adapter else None
+    pairs = [(address, host) for address, host, _ in paired_devices() if address == phone]
+    if not pairs or (adapter and (phone, adapter) not in pairs):
+        raise ValueError("Pair this phone in your Linux Bluetooth settings first. See phone-edge devices.")
+    if not adapter and len(pairs) > 1:
+        raise ValueError("This phone is paired on multiple adapters. Select one with --adapter.")
+
+    width, height = args.size
+    binary = args.deskflow_core.expanduser().resolve()
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError("Give --deskflow-core the path to the executable from scripts/build-deskflow.sh.")
+    kde_id = args.kde_device
+    if kde_id and (len(kde_id) > 128 or not kde_id.isascii() or not kde_id.replace("_", "a").isalnum()):
+        raise ValueError("Invalid KDE Connect device ID.")
+
+    side = args.side or current_side()
+    if side == "unknown":
+        side = "right"
+
+    server = CONFIG_DIR / "tls/server.pem"
+    client = CONFIG_DIR / "tls/client.pem"
+    create_certificate(server, "Phone Edge Deskflow server")
+    create_certificate(client, "Phone Edge Deskflow client")
+    write_private(CONFIG_DIR / "tls/trusted-clients", f"v2:sha256:{certificate_hash(client)}\n")
+    write_private(CONFIG_DIR / "tls/server-fingerprint", certificate_hash(server) + "\n")
+    write_private(LAYOUT, layout_text(side))
+    write_private(CONFIG_DIR / "deskflow.conf", deskflow_settings(args.port))
+    write_private(SETTINGS, json.dumps({
+        "phone_address": phone, "adapter_address": adapter or pairs[0][1],
+        "width": width, "height": height, "port": args.port, "deskflow_core": str(binary),
+        "kde_device_id": kde_id,
+    }, indent=2) + "\n")
+    print("Phone Edge is configured. Run phone-edge start to begin sharing.")
+
+
+def unit_state():
+    fields = run("systemctl", "--user", "show", UNIT, "-p", "LoadState", "-p", "ActiveState")
+    props = dict(line.split("=", 1) for line in fields.splitlines() if "=" in line)
+    return UNIT_STATES.get(props.get("ActiveState"), "unavailable") if props.get("LoadState") == "loaded" else "unavailable"
+
+
+def kde_device(config):
+    device_id = config.get("kde_device_id")
+    if not device_id:
+        raise ValueError("KDE Connect is not configured.")
+    bus = dbus.SessionBus()
+    owner = bus.get_name_owner(KDE)
+    return bus.get_object(owner, f"/modules/kdeconnect/devices/{device_id}", introspect=False)
+
+
+def plugin_enabled(device, plugin):
+    return bool(device.isPluginEnabled(plugin, dbus_interface=KDE_DEVICE, timeout=2))
+
+
+def status(error=None):
+    result = dict(side="unknown", sharing="unavailable", reachable=None, notifications=None, clipboard=None, error=error)
+    try:
+        result["side"] = current_side()
+        result["sharing"] = unit_state()
+    except ERRORS:
+        pass
+    try:
+        device = kde_device(load())
+        result["reachable"] = bool(device.Get(
+            KDE_DEVICE, "isReachable", dbus_interface="org.freedesktop.DBus.Properties", timeout=2,
+        ))
+        for feature, plugin in PLUGINS.items():
+            result[feature] = plugin_enabled(device, plugin)
+    except ERRORS:
+        pass
+    return result
+
+
+def set_side(side):
+    old = current_side()
+    if old == "unknown":
+        raise ValueError("Complete setup before switching sides.")
+    if old == side:
+        return
+    write_private(LAYOUT, layout_text(side))
+    try:
+        run("systemctl", "--user", "try-restart", "--no-block", UNIT)
+    except ERRORS:
+        write_private(LAYOUT, layout_text(old))
+        raise
+
+
+def reconnect(config):
+    if unit_state() == "waiting":
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel:
+            channel.settimeout(0.3)
+            try:
+                channel.connect(str(RUNTIME_DIR / "reports.sock"))
+                channel.sendall(b"+")
+            except OSError:
+                pass  # The service may be starting its normal retry.
+    if config.get("kde_device_id"):
+        run("kdeconnect-cli", "--refresh")
+
+
+def action(command, config):
+    if command.startswith("side-"):
+        set_side(command.removeprefix("side-"))
+    elif command in ("start", "stop", "toggle-sharing"):
+        if command == "toggle-sharing":
+            command = "start" if unit_state() == "off" else "stop"
+        run("systemctl", "--user", command, "--no-block", UNIT)
+    elif command in ("toggle-notifications", "toggle-clipboard"):
+        plugin = PLUGINS[command.removeprefix("toggle-")]
+        device = kde_device(config)
+        enabled = not plugin_enabled(device, plugin)
+        device.setPluginEnabled(plugin, dbus.Boolean(enabled), dbus_interface=KDE_DEVICE, timeout=2)
+        if plugin_enabled(device, plugin) != enabled:
+            raise ValueError("KDE Connect did not apply the setting.")
+    elif command == "reconnect":
+        reconnect(config)
+
+
+def size_argument(value):
+    try:
+        width, height = map(int, value.lower().split("x"))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Use WIDTHxHEIGHT.") from error
+    if not (1 <= width <= 32767 and 1 <= height <= 32767):
+        raise argparse.ArgumentTypeError("Dimensions must be 1–32767 pixels.")
+    return width, height
+
+
+def port_argument(value):
+    try:
+        port = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Use a TCP port from 1 to 65535.") from error
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("Use a TCP port from 1 to 65535.")
+    return port
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    setup_parser = commands.add_parser("setup", help="Configure one paired phone and generate local TLS credentials")
+    setup_parser.add_argument("--phone", required=True, metavar="ADDRESS")
+    setup_parser.add_argument("--adapter", metavar="ADDRESS")
+    setup_parser.add_argument("--size", type=size_argument, required=True, metavar="WIDTHxHEIGHT")
+    setup_parser.add_argument("--deskflow-core", type=Path, required=True, metavar="PATH")
+    setup_parser.add_argument("--port", type=port_argument, default=PORT, metavar="PORT")
+    setup_parser.add_argument("--side", choices=("left", "right"))
+    setup_parser.add_argument("--kde-device", metavar="ID")
+    for name in ("devices", "status", "start", "stop", "side-left", "side-right",
+                 "toggle-sharing", "toggle-notifications", "toggle-clipboard", "reconnect"):
+        commands.add_parser(name)
+    args = parser.parse_args()
+    command = args.command
+
+    if command in ("setup", "devices"):
+        try:
+            if command == "setup":
+                CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+                with (CONFIG_DIR / "control.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    setup(args)
+            else:
+                for phone, adapter, name in paired_devices():
+                    print(f"{phone}\t{adapter}\t{name!r}")
+            return 0
+        except ERRORS as error:
+            print(f"Phone Edge: {error}", file=sys.stderr)
+            return 1
+
+    error = None
+    if command != "status":
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with (CONFIG_DIR / "control.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                action(command, {} if command == "stop" else load())
+        except ERRORS as reason:
+            print(f"Phone Edge: {reason}", file=sys.stderr)
+            error = {
+                "side-left": "side-unavailable", "side-right": "side-unavailable",
+                "toggle-notifications": "notifications-unavailable", "toggle-clipboard": "clipboard-unavailable",
+                "reconnect": "reconnect-failed",
+            }.get(command, "sharing-unavailable")
+    print(json.dumps(status(error)))
+    return 1 if error else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,15 @@
+[Unit]
+Description=Phone Edge Bluetooth input sharing
+PartOf=graphical-session.target
+Requires=phone-edge-hid.service
+After=phone-edge-hid.service
+
+[Service]
+Type=notify
+NotifyAccess=all
+ExecStart=%h/.local/lib/phone-edge/run-deskflow
+TimeoutStartSec=infinity
+TimeoutStopSec=5s
+Restart=always
+RestartSec=4s
+NoNewPrivileges=yes

@@ -1,0 +1,99 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: Apache-2.0
+"""Wait for Bluetooth and launch the private Deskflow server and client."""
+
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+from phone_edge_config import CONFIG_DIR, PHONE, RUNTIME_DIR, load
+
+
+def wait_for_hid(path):
+    next_attempt = 0.0
+    retry_interval = 2.0
+    while True:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+                client.settimeout(0.3)
+                client.connect(str(path))
+                client.sendall(b"?")
+                if client.recv(1) == b"1":
+                    return
+                now = time.monotonic()
+                if now >= next_attempt:
+                    client.sendall(b"+")
+                    next_attempt = now + retry_interval
+                    retry_interval = min(30, retry_interval * 2)
+        except OSError:
+            pass
+        time.sleep(0.5)
+
+
+def listening(port, local_only=False):
+    filters = ["src", "127.0.0.1", "and"] if local_only else []
+    return bool(subprocess.check_output(
+        ["ss", "-Hlnt", *filters, "sport", "=", f":{port}"], text=True, timeout=2,
+    ).strip())
+
+
+def stop(child):
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+def run():
+    cfg = load()
+    port = cfg["port"]
+    binary = Path(cfg["deskflow_core"])
+    helper = Path(__file__).resolve().with_name("phone-edge-classic")
+    fingerprint = (CONFIG_DIR / "tls/server-fingerprint").read_text(encoding="utf-8").strip()
+
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError("The configured deskflow-core executable is unavailable.")
+    if listening(port):
+        raise ValueError(f"TCP port {port} is already in use.")
+
+    path = RUNTIME_DIR / "reports.sock"
+    wait_for_hid(path)
+    isolated_env = dict(
+        os.environ,
+        DESKFLOW_RELATIVE_MOVE_SCREEN=PHONE,
+        XDG_CONFIG_HOME=str(CONFIG_DIR / "deskflow-profile"),
+        XDG_STATE_HOME=str(CONFIG_DIR / "deskflow-state"),
+    )
+    server = subprocess.Popen([str(binary), "server", "-s", str(CONFIG_DIR / "deskflow.conf")], env=isolated_env)
+    try:
+        deadline = time.monotonic() + 10
+        while server.poll() is None and time.monotonic() < deadline:
+            if listening(port, local_only=True):
+                return subprocess.call([
+                    str(helper), str(path), str(CONFIG_DIR / "tls/client.pem"), fingerprint,
+                    str(port), PHONE, str(cfg["width"]), str(cfg["height"]),
+                ])
+            time.sleep(0.1)
+        raise ValueError("Deskflow did not listen on 127.0.0.1.")
+    finally:
+        stop(server)
+
+
+if __name__ == "__main__":
+    def quit_service(_signum, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, quit_service)
+    signal.signal(signal.SIGINT, quit_service)
+    try:
+        sys.exit(run())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Phone Edge: {error}", file=sys.stderr, flush=True)
+        sys.exit(1)

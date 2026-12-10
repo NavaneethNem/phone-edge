@@ -1,0 +1,20 @@
+Subject: Forward relative motion to a designated Deskflow client
+
+SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
+
+--- a/src/lib/server/Server.cpp
++++ b/src/lib/server/Server.cpp
+@@ -1872,5 +1872,11 @@
+-    // warp cursor if it moved.
+-    if (m_x != xOld || m_y != yOld) {
++    // A relative-only receiver owns its visible cursor. Keep tracking the
++    // virtual position for edge handoff, but forward movement even when it is clamped.
++    const static auto relativeScreen = std::getenv("DESKFLOW_RELATIVE_MOVE_SCREEN");
++    if (relativeScreen != nullptr && getName(m_active) == relativeScreen) {
++      if (dx != 0 || dy != 0) {
++        m_active->mouseRelativeMove(dx, dy);
++      }
++    } else if (m_x != xOld || m_y != yOld) {
+       LOG_VERBOSE("move on %s to %d,%d", getName(m_active).c_str(), m_x, m_y);
+       m_active->mouseMove(m_x, m_y);
+     }

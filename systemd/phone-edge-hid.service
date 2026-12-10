@@ -1,0 +1,12 @@
+[Unit]
+Description=Phone Edge Bluetooth HID transport
+PartOf=graphical-session.target
+StopWhenUnneeded=yes
+
+[Service]
+ExecStart=%h/.local/lib/phone-edge/phone-edge-hid
+RuntimeDirectory=phone-edge
+RuntimeDirectoryMode=0700
+Restart=always
+RestartSec=4s
+NoNewPrivileges=yes

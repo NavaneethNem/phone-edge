@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+import pathlib
+import signal
+import socket
+import sys
+import threading
+import time
+from collections import deque
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+try:
+    from gi.repository import GLibUnix
+except ImportError:
+    add_signal = GLib.unix_signal_add
+else:
+    add_signal = GLibUnix.signal_add
+
+from phone_edge_config import RUNTIME_DIR, load
+
+BLUEZ = "org.bluez"
+ADAPTER_INTERFACE = BLUEZ + ".Adapter1"
+DEVICE_INTERFACE = BLUEZ + ".Device1"
+PROFILE_INTERFACE = "org.bluez.Profile1"
+PROFILE_UUID = "937a549e-a5be-4e74-87f7-7b9f60657d1a"
+BT_SECURITY = 4
+BT_SECURITY_MEDIUM = 2
+REPORT_SIZES = {1: 8, 2: 5}
+REPORT_INTERVAL_MS = 8
+MAX_PENDING_REPORTS = 64
+MAX_BLOCKED_SECONDS = 0.75
+
+
+def find_target(objects, phone_address, adapter_address):
+    candidates = []
+    for path, interfaces in objects.items():
+        device = interfaces.get(DEVICE_INTERFACE, {})
+        if device.get("Address", "").upper() != phone_address:
+            continue
+        # Public addresses can have a BR/EDR bearer. Older BlueZ exposes
+        # Paired without a separate Bonded property.
+        if device.get("AddressType", "public") != "public" or not device.get("Paired"):
+            continue
+        classic = interfaces.get(BLUEZ + ".Bearer.BREDR1", device)
+        if not classic.get("Paired", device.get("Paired")) or not classic.get("Bonded", True):
+            continue
+        adapter = objects.get(device.get("Adapter"), {}).get(ADAPTER_INTERFACE, {})
+        local_address = adapter.get("Address", "").upper()
+        if not local_address or not adapter.get("Powered"):
+            continue
+        if adapter_address and local_address != adapter_address:
+            continue
+        candidates.append((not bool(classic.get("Connected")), str(path), local_address))
+    if candidates:
+        _, path, local_address = min(candidates)
+        return path, local_address
+    return None
+
+
+def add_relative_axis(first, second):
+    first = (first ^ 128) - 128
+    second = (second ^ 128) - 128
+    return first + second
+
+
+class Adapter:
+    def __init__(self, config):
+        self.phone_address = config["phone_address"]
+        self.adapter_address = config["adapter_address"]
+        self.bus = dbus.SystemBus()
+        self.bluez_owner = ""
+        self.profile_registered = False
+        self.connected_path = None
+        self.loop = GLib.MainLoop()
+        self.channels = {}
+        self.sources = {}
+        self.sessions = set()
+        self.dialing = False
+        self.path = RUNTIME_DIR / "reports.sock"
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_NONBLOCK)
+        self.listener.bind(str(self.path))
+        self.listener.listen(1)
+        GLib.io_add_watch(self.listener.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, self.accept_session)
+        self.bus.add_signal_receiver(
+            self.on_device_properties,
+            signal_name="PropertiesChanged",
+            dbus_interface="org.freedesktop.DBus.Properties",
+            bus_name=BLUEZ,
+            arg0=DEVICE_INTERFACE,
+            path_keyword="path",
+        )
+
+    def on_device_properties(self, _interface, changed, _invalidated, path=None):
+        suffix = "/dev_" + self.phone_address.replace(":", "_")
+        if path and path.endswith(suffix) and changed.get("Connected"):
+            self.start_outbound()
+
+    def on_bluez_owner(self, owner):
+        if owner == self.bluez_owner:
+            return
+        self.bluez_owner = str(owner)
+        self.profile_registered = False
+        self.close_channels()
+        self.register_profile()
+
+    def register_profile(self):
+        if self.bluez_owner and not self.profile_registered:
+            try:
+                self.profile.register()
+            except dbus.DBusException as error:
+                print(f"Waiting for the BlueZ profile manager: {error.get_dbus_name()}", flush=True)
+            else:
+                self.profile_registered = True
+                print("Classic HID profile registered; waiting for the paired phone", flush=True)
+        return GLib.SOURCE_CONTINUE
+
+    def verify_sender(self, sender):
+        if sender != self.bluez_owner:
+            raise dbus.exceptions.DBusException("Bluetooth profile calls require BlueZ", name="org.bluez.Error.Rejected")
+
+    def install_channel(self, kind, channel):
+        channel.setblocking(False)
+        self.close_channel(kind)
+        self.channels[kind] = channel
+        if kind == "interrupt":
+            self.pending_reports = deque()
+            self.report_timer = 0
+            self.blocked_since = None
+            self.mouse_buttons = 0
+        self.sources[kind] = GLib.io_add_watch(
+            channel.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+            lambda _fd, flags: self.on_phone(kind, flags),
+        )
+        print(f"Classic HID {kind} connected", flush=True)
+        if len(self.channels) == 2:
+            print("Classic HID keyboard and mouse ready", flush=True)
+
+    def start_outbound(self):
+        if self.ready() or self.dialing or not self.profile_registered:
+            return
+        try:
+            object_manager = self.bus.get_object(self.bluez_owner, "/", introspect=False)
+            objects = object_manager.GetManagedObjects(
+                dbus_interface="org.freedesktop.DBus.ObjectManager", timeout=3,
+            )
+        except dbus.DBusException as error:
+            print(f"Unable to check Bluetooth pairing: {error.get_dbus_name()}", flush=True)
+            return
+        target = find_target(objects, self.phone_address, self.adapter_address)
+        if target is None:
+            print("Waiting for the configured phone to be paired on a powered Classic Bluetooth adapter", flush=True)
+            return
+        self.dialing = True
+        path, local_address = target
+        threading.Thread(
+            target=self.dial, args=(self.bluez_owner, path, local_address), daemon=True,
+        ).start()
+
+    def dial(self, owner, path, local_address):
+        channels = {}
+        try:
+            for kind, psm in (("control", 0x11), ("interrupt", 0x13)):
+                channel = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+                channels[kind] = channel
+                channel.settimeout(7)
+                channel.setsockopt(socket.SOL_BLUETOOTH, BT_SECURITY, bytes([BT_SECURITY_MEDIUM, 0]))
+                channel.bind((local_address, 0))
+                channel.connect((self.phone_address, psm))
+                print(f"Opened encrypted Classic HID {kind} channel", flush=True)
+        except OSError as error:
+            print(f"Could not connect Classic HID {kind}: {error}", flush=True)
+            for channel in channels.values():
+                channel.close()
+            channels = {}
+        GLib.idle_add(self.finish_dial, owner, path, channels)
+
+    def finish_dial(self, owner, path, channels):
+        self.dialing = False
+        if owner != self.bluez_owner or not self.profile_registered:
+            for channel in channels.values():
+                channel.close()
+            return False
+        self.connected_path = path if channels else None
+        for kind, channel in channels.items():
+            self.install_channel(kind, channel)
+        return False
+
+    def close_channel(self, kind, from_callback=False):
+        source = self.sources.pop(kind, None)
+        if source is not None and not from_callback:
+            GLib.source_remove(source)
+        channel = self.channels.pop(kind, None)
+        if channel is not None:
+            if kind == "interrupt" and self.report_timer:
+                GLib.source_remove(self.report_timer)
+                self.report_timer = 0
+            channel.close()
+
+    def close_channels(self):
+        self.connected_path = None
+        for kind in tuple(self.channels):
+            self.close_channel(kind)
+
+    def on_phone(self, kind, flags):
+        try:
+            data = self.channels[kind].recv(64) if flags & GLib.IO_IN else b""
+            if data:
+                if kind == "control":
+                    self.control(data)
+                return True
+        except BlockingIOError:
+            return True
+        except OSError as error:
+            print(f"Classic HID channel closed: {error}", flush=True)
+        else:
+            print(f"Phone closed the Classic HID {kind} channel", flush=True)
+        self.close_channel(kind, from_callback=True)
+        self.close_channels()
+        return False
+
+    def control(self, data):
+        command = data[0] & 0xF0
+        channel = self.channels["control"]
+        if command == 0x60:
+            channel.send(bytes([0xA0, 1]))
+        elif command in (0x50, 0x70, 0x90):
+            channel.send(bytes([0x00 if data[0] != 0x70 else 0x03]))
+        elif command == 0x80:
+            channel.send(bytes([0xA0, 0]))
+        elif command == 0x40 and len(data) > 1 and data[1] in REPORT_SIZES:
+            channel.send(bytes([0xA1, data[1]]) + bytes(REPORT_SIZES[data[1]]))
+        elif command not in (0x10, 0xA0):
+            channel.send(bytes([0x03]))
+
+    def ready(self):
+        return len(self.channels) == 2
+
+    def accept_session(self, _fd, _flags):
+        try:
+            client, _ = self.listener.accept()
+        except BlockingIOError:
+            return True
+        if self.sessions:
+            client.close()
+            return True
+        client.setblocking(False)
+        self.sessions.add(client)
+        GLib.io_add_watch(client.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+                          lambda _sock, flags: self.receive_report(client, flags))
+        return True
+
+    def receive_report(self, client, flags):
+        try:
+            data = client.recv(64) if flags & GLib.IO_IN else b""
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if data == b"+":
+            self.start_outbound()
+            return True
+        if data == b"?":
+            try:
+                client.send(b"1" if self.ready() else b"0")
+                return True
+            except OSError:
+                pass
+        elif data:
+            if self.ready() and data[0] in REPORT_SIZES and len(data) == REPORT_SIZES[data[0]] + 1:
+                self.send_report(data)
+            return True
+        if self.ready():
+            for report_id, size in REPORT_SIZES.items():
+                self.send_report(bytes([report_id]) + bytes(size))
+        self.sessions.discard(client)
+        client.close()
+        return False
+
+    def send_report(self, data):
+        if not self.ready():
+            return
+        motion = False
+        if data[0] == 2:
+            buttons = data[1]
+            motion = buttons == self.mouse_buttons and any(data[2:4]) and not any(data[4:])
+            self.mouse_buttons = buttons
+
+        # Adjacent motion can be combined. A key, button transition or wheel
+        # report ends the batch so the receiver observes the original order.
+        if motion and self.pending_reports and self.pending_reports[-1][0]:
+            previous = self.pending_reports[-1][1]
+            dx = add_relative_axis(previous[2], data[2])
+            dy = add_relative_axis(previous[3], data[3])
+            if -127 <= dx <= 127 and -127 <= dy <= 127:
+                self.pending_reports[-1] = True, bytes((2, buttons, dx & 255, dy & 255, 0, 0))
+                return
+        if len(self.pending_reports) >= MAX_PENDING_REPORTS:
+            print("Classic HID report queue did not drain", flush=True)
+            self.close_channels()
+            return
+        self.pending_reports.append((motion, data))
+        # After idle, send immediately. Keep the timer for the next burst so
+        # sustained high-rate movement is still coalesced before transmission.
+        if not self.report_timer and self.flush_reports():
+            self.report_timer = GLib.timeout_add(REPORT_INTERVAL_MS, self.flush_reports)
+
+    def flush_reports(self):
+        interrupt = self.channels["interrupt"]
+        had_reports = bool(self.pending_reports)
+        try:
+            while self.pending_reports:
+                _, data = self.pending_reports[0]
+                interrupt.send(b"\xA1" + data)
+                self.pending_reports.popleft()
+                self.blocked_since = None
+        except BlockingIOError:
+            now = time.monotonic()
+            if self.blocked_since is None:
+                self.blocked_since = now
+            if now - self.blocked_since < MAX_BLOCKED_SECONDS:
+                return True
+            print("Classic HID input channel stopped accepting reports", flush=True)
+        except OSError as error:
+            print(f"Classic HID report delivery stopped: {error}", flush=True)
+        else:
+            if had_reports:
+                return True
+            self.report_timer = 0
+            return False
+        self.report_timer = 0
+        self.close_channels()
+        return False
+
+    def run(self):
+        try:
+            record = pathlib.Path(__file__).with_name("omarchy-hid.xml").read_text(encoding="utf-8")
+            self.profile = Profile(self, record)
+            self.bus.watch_name_owner(BLUEZ, self.on_bluez_owner)
+            GLib.timeout_add_seconds(4, self.register_profile)
+            print("Waiting for BlueZ and paired Classic Bluetooth input", flush=True)
+            self.loop.run()
+        finally:
+            self.close_channels()
+            self.listener.close()
+            self.path.unlink(missing_ok=True)
+
+class Profile(dbus.service.Object):
+    def __init__(self, adapter, record):
+        self.adapter = adapter
+        self.record = record
+        self.path = "/org/phoneedge/ClassicHid"
+        super().__init__(adapter.bus, self.path)
+
+    def register(self):
+        options = {
+            "Name": "Phone Edge Bluetooth keyboard and mouse",
+            "Role": "server",
+            "RequireAuthentication": dbus.Boolean(True),
+            "RequireAuthorization": dbus.Boolean(True),
+            "ServiceRecord": self.record,
+        }
+        # Publish the HID SDP record while leaving BlueZ's HID Host listeners in place.
+        manager = self.adapter.bus.get_object(self.adapter.bluez_owner, "/org/bluez", introspect=False)
+        manager.RegisterProfile(
+            dbus.ObjectPath(self.path), PROFILE_UUID, dbus.Dictionary(options, signature="sv"),
+            dbus_interface=BLUEZ + ".ProfileManager1", timeout=3,
+        )
+
+    @dbus.service.method(PROFILE_INTERFACE, in_signature="oha{sv}", out_signature="", sender_keyword="sender")
+    def NewConnection(self, _path, _fd, _properties, sender=None):
+        self.adapter.verify_sender(sender)
+        raise dbus.DBusException("Only outgoing phone connections are supported", name="org.bluez.Error.Rejected")
+
+    @dbus.service.method(PROFILE_INTERFACE, in_signature="o", out_signature="", sender_keyword="sender")
+    def RequestDisconnection(self, path, sender=None):
+        self.adapter.verify_sender(sender)
+        if str(path) == self.adapter.connected_path:
+            self.adapter.close_channels()
+
+    @dbus.service.method(PROFILE_INTERFACE, in_signature="", out_signature="", sender_keyword="sender")
+    def Release(self, sender=None):
+        self.adapter.verify_sender(sender)
+        self.adapter.profile_registered = False
+        self.adapter.close_channels()
+
+    @dbus.service.method(PROFILE_INTERFACE, in_signature="", out_signature="", sender_keyword="sender")
+    def Cancel(self, sender=None):
+        self.adapter.verify_sender(sender)
+
+if __name__ == "__main__":
+    DBusGMainLoop(set_as_default=True)
+    try:
+        adapter = Adapter(load())
+    except (OSError, ValueError, dbus.DBusException) as error:
+        sys.exit(str(error))
+    add_signal(GLib.PRIORITY_DEFAULT, signal.SIGTERM, adapter.loop.quit)
+    adapter.run()

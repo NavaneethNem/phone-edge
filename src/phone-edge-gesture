@@ -1,0 +1,43 @@
+#!/usr/bin/python3
+"""Route a compositor swipe to the focused phone or the desktop."""
+
+import errno
+import os
+from pathlib import Path
+import socket
+import sys
+
+
+LOCAL_ACTIONS = {
+    "l": 'hl.dsp.focus({workspace = "r-1"})',
+    "r": 'hl.dsp.focus({workspace = "r+1"})',
+    "d": 'hl.dsp.global("omarchy:menu.root")',
+}
+
+
+def main():
+    if len(sys.argv) != 2:
+        return 2
+    gesture = sys.argv[1]
+    if gesture not in ("u", "d") and not (
+        len(gesture) == 2 and gesture[0] in "lr" and gesture[1] in "12345"
+    ):
+        return 2
+
+    path = Path(os.environ["XDG_RUNTIME_DIR"]) / "phone-edge" / "gestures.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as channel:
+        try:
+            channel.sendto(gesture.encode("ascii"), str(path))
+            return 0
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ECONNREFUSED):
+                raise
+
+    action = LOCAL_ACTIONS.get(gesture[0])
+    if action:
+        os.execvp("hyprctl", ["hyprctl", "dispatch", action])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
